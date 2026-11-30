@@ -28,6 +28,11 @@ static void test_ec_sync_cycletime_nonpositive(void)
   ec_sync(100000, -1000000, &offsettime, &integral);
   CHECK(offsettime == 0);
   CHECK(integral == 77);
+
+  offsettime = 456;
+  ec_sync(100000, INT64_MIN, &offsettime, &integral);
+  CHECK(offsettime == 0);
+  CHECK(integral == 77);
 }
 
 static void test_ec_sync_normal_pi(void)
@@ -122,6 +127,35 @@ static void test_ec_cycle_step(void)
 }
 
 #if defined(__linux__) || defined(_WIN32)
+typedef struct
+{
+  boolean * dorun;
+  int       delay_ms;
+} ec_sleep_stop_argt;
+
+#if defined(_WIN32)
+static DWORD WINAPI ec_sleep_stop_proc(LPVOID ptr)
+{
+  ec_sleep_stop_argt * arg = (ec_sleep_stop_argt *)ptr;
+
+  Sleep((DWORD)arg->delay_ms);
+  ec_atomic_store_bool(arg->dorun, FALSE);
+  return 0;
+}
+#else
+static void * ec_sleep_stop_proc(void * ptr)
+{
+  ec_sleep_stop_argt * arg = (ec_sleep_stop_argt *)ptr;
+  struct timespec      delay;
+
+  delay.tv_sec = arg->delay_ms / 1000;
+  delay.tv_nsec = (long)(arg->delay_ms % 1000) * 1000000L;
+  (void)nanosleep(&delay, NULL);
+  ec_atomic_store_bool(arg->dorun, FALSE);
+  return NULL;
+}
+#endif
+
 static void test_ec_timespec_and_timer(void)
 {
   struct timespec  ts;
@@ -146,6 +180,17 @@ static void test_ec_timespec_and_timer(void)
   ts.tv_nsec = 0L;
   ec_timespec_add(&ts, -2500000000LL);
   CHECK(ts.tv_sec == 7 && ts.tv_nsec == 500000000L);
+
+  ts.tv_sec = 5;
+  ts.tv_nsec = 0L;
+  ec_timespec_add(&ts, -1LL);
+  CHECK(ts.tv_sec == 4 && ts.tv_nsec == 999999999L);
+
+  ts.tv_sec = 100;
+  ts.tv_nsec = 0L;
+  ec_timespec_add(&ts, EC_MAX_SLEEP_NSEC);
+  CHECK(ts.tv_sec == (time_t)(100LL + (EC_MAX_SLEEP_NSEC / EC_NSEC_PER_SEC)));
+  CHECK(ts.tv_nsec == (long)(EC_MAX_SLEEP_NSEC % EC_NSEC_PER_SEC));
 
   ec_timer_start(&timer);
   CHECK(timer.deadline.tv_nsec >= 0L);
@@ -175,8 +220,8 @@ static void test_ec_timespec_and_timer(void)
 
   /* Long sleep interrupted via dorun = FALSE must return promptly (< 1 s). */
   {
-    volatile boolean  dorun_false = FALSE;
-    struct timespec   limit;
+    boolean          dorun_false = FALSE;
+    struct timespec  limit;
 
     ec_timer_start(&timer);
     ec_monotonic_now(&limit);
@@ -185,8 +230,76 @@ static void test_ec_timespec_and_timer(void)
     ec_monotonic_now(&after);
     CHECK(ec_timespec_le(&after, &limit));
   }
+
+  /* Active 5 s sleep interrupted mid-way (~30 ms) by another thread must stop
+     within the 50 ms slice (< 1 s). */
+  {
+    boolean             dorun_live = TRUE;
+    ec_sleep_stop_argt  arg;
+    struct timespec     limit;
+#if defined(_WIN32)
+    HANDLE              helper;
+#else
+    pthread_t           helper;
+    int                 rc;
+#endif
+
+    arg.dorun = &dorun_live;
+    arg.delay_ms = 30;
+    ec_timer_start(&timer);
+    ec_monotonic_now(&limit);
+    ec_timespec_add(&limit, EC_NSEC_PER_SEC);
+#if defined(_WIN32)
+    helper = CreateThread(NULL, 0, ec_sleep_stop_proc, &arg, 0, NULL);
+    CHECK(helper != NULL);
+    if(helper != NULL)
+    {
+      ec_timer_sleep(&timer, 5000000000LL, &dorun_live);
+      ec_monotonic_now(&after);
+      CHECK(WaitForSingleObject(helper, 2000) == WAIT_OBJECT_0);
+      (void)CloseHandle(helper);
+      CHECK(ec_timespec_le(&after, &limit));
+      CHECK(!ec_atomic_load_bool(&dorun_live));
+    }
+#else
+    rc = pthread_create(&helper, NULL, ec_sleep_stop_proc, &arg);
+    CHECK(rc == 0);
+    if(rc == 0)
+    {
+      ec_timer_sleep(&timer, 5000000000LL, &dorun_live);
+      ec_monotonic_now(&after);
+      CHECK(pthread_join(helper, NULL) == 0);
+      CHECK(ec_timespec_le(&after, &limit));
+      CHECK(!ec_atomic_load_bool(&dorun_live));
+    }
+#endif
+  }
 }
 #endif
+
+static void test_atomic_helpers(void)
+{
+  boolean  flag = FALSE;
+  int      wkc = 0;
+  int64    cycle = 0;
+  int64    big_cycle = ((int64)0x12345678LL << 32) | 0x9ABCDEF0LL;
+
+  CHECK(ec_atomic_load_bool(&flag) == FALSE);
+  ec_atomic_store_bool(&flag, TRUE);
+  CHECK(ec_atomic_load_bool(&flag) == TRUE);
+  ec_atomic_store_bool(&flag, FALSE);
+  CHECK(ec_atomic_load_bool(&flag) == FALSE);
+
+  ec_atomic_store_int(&wkc, 42);
+  CHECK(wkc == 42);
+  ec_atomic_store_int(&wkc, -1);
+  CHECK(wkc == -1);
+
+  cycle = big_cycle;
+  CHECK(ec_atomic_load_int64(&cycle) == big_cycle);
+  cycle = -big_cycle;
+  CHECK(ec_atomic_load_int64(&cycle) == -big_cycle);
+}
 
 static void test_context_and_parcel_zero_init(void)
 {
@@ -252,6 +365,7 @@ int main(void)
 #if defined(__linux__) || defined(_WIN32)
   test_ec_timespec_and_timer();
 #endif
+  test_atomic_helpers();
   test_context_and_parcel_zero_init();
   test_version_and_abi_introspection();
 

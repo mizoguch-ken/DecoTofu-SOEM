@@ -8,6 +8,12 @@
 extern "C" {
 #endif
 
+#if defined(__has_include)
+#  if __has_include("decotofusoem_version.h")
+#    include "decotofusoem_version.h"
+#  endif
+#endif
+
 #ifndef DECOTOFUSOEM_VERSION_STRING
 #define DECOTOFUSOEM_VERSION_STRING "2.0.0"
 #endif
@@ -25,12 +31,22 @@ typedef struct ecx_parcel
   boolean             *isprocess;
 } ecx_parcelt;
 
-/* Context lifecycle */
+/* Context lifecycle.
+   ec_redport(context) returns the redundant-port storage owned by context and
+   freed by ec_free_context(). Callers of ecx_init_redundant() must pass
+   ec_redport(context) and must not overwrite context->port.redport with an
+   externally allocated buffer. */
 ecx_contextt * ec_malloc_context(void);
 void ec_free_context(ecx_contextt * context);
 ecx_redportt * ec_redport(ecx_contextt * context);
 
-/* Parcel and cyclic thread lifecycle */
+/* Parcel and cyclic thread lifecycle.
+   Lifecycle operations on the same ecx_parcelt (ec_run, ec_wait_thread,
+   ec_stop, ec_free_parcel) must be serialized externally by the caller.
+   ec_wait_thread() returns 1 when the cyclic thread has exited (or no thread
+   was running), 0 when the wait timed out and the thread is still running,
+   and -1 on invalid arguments, OS wait failure, or when timed wait is not
+   supported on the target platform. */
 ecx_parcelt * ec_malloc_parcel(ecx_contextt * context);
 void ec_free_parcel(ecx_parcelt * parcel);
 int ec_run(ecx_parcelt * parcel);

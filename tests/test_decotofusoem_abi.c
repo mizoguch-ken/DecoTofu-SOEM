@@ -3,6 +3,7 @@
 #endif
 
 #include <ctype.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,10 @@
 #endif
 
 #include "decotofusoem.h"
+
+#ifndef DECOTOFUSOEM_EXPORT_COUNT
+#define DECOTOFUSOEM_EXPORT_COUNT 117
+#endif
 
 static int failures = 0;
 
@@ -67,11 +72,7 @@ static void test_all_exports_resolve(void)
   }
 
 #if defined(_WIN32)
-  handle = GetModuleHandleA(DECOTOFUSOEM_LIBRARY_NAME);
-  if(handle == NULL)
-  {
-    handle = GetModuleHandleA("decotofusoem.dll");
-  }
+  handle = LoadLibraryA(DECOTOFUSOEM_LIBRARY_PATH);
   CHECK(handle != NULL);
 #else
   handle = dlopen(DECOTOFUSOEM_LIBRARY_PATH, RTLD_NOW | RTLD_LOCAL);
@@ -107,12 +108,19 @@ static void test_all_exports_resolve(void)
       }
 #endif
     }
-#if !defined(_WIN32)
+#if defined(__linux__)
+    CHECK(dlsym(handle, "ecatthread") == NULL);
+    CHECK(dlsym(handle, "ec_sync") == NULL);
+#endif
+#if defined(_WIN32)
+    (void)FreeLibrary(handle);
+#else
     (void)dlclose(handle);
 #endif
   }
 
   (void)fclose(fp);
+  CHECK(count == DECOTOFUSOEM_EXPORT_COUNT);
   CHECK(count == 117);
 }
 
@@ -128,6 +136,15 @@ static void test_introspection(void)
   CHECK(ec_sizeof_group() == sizeof(ec_groupt));
   CHECK(ec_max_slave() == EC_MAXSLAVE);
   CHECK(ec_max_group() == EC_MAXGROUP);
+
+  /* Verify ecx_parcelt ABI layout order and packed pointer size. */
+  CHECK(offsetof(ecx_parcelt, context) == 0);
+  CHECK(offsetof(ecx_parcelt, context) < offsetof(ecx_parcelt, thread));
+  CHECK(offsetof(ecx_parcelt, thread) < offsetof(ecx_parcelt, wkc));
+  CHECK(offsetof(ecx_parcelt, wkc) < offsetof(ecx_parcelt, cycletime));
+  CHECK(offsetof(ecx_parcelt, cycletime) < offsetof(ecx_parcelt, dorun));
+  CHECK(offsetof(ecx_parcelt, dorun) < offsetof(ecx_parcelt, isprocess));
+  CHECK(sizeof(ecx_parcelt) == 6 * sizeof(void *));
 }
 
 static void test_lifecycle_and_thread(void)
@@ -171,6 +188,29 @@ static void test_lifecycle_and_thread(void)
     bad.thread = NULL;
     CHECK(ec_run(&bad) == 0);
 
+    bad = *parcel;
+    bad.wkc = NULL;
+    CHECK(ec_run(&bad) == 0);
+
+    bad = *parcel;
+    bad.cycletime = NULL;
+    CHECK(ec_run(&bad) == 0);
+
+    bad = *parcel;
+    bad.dorun = NULL;
+    CHECK(ec_run(&bad) == 0);
+
+    bad = *parcel;
+    bad.isprocess = NULL;
+    CHECK(ec_run(&bad) == 0);
+
+    bad = *parcel;
+    *bad.dorun = TRUE;
+    bad.thread = NULL;
+    CHECK(ec_wait_thread(&bad, 0) == -1);
+    CHECK(ec_stop(&bad, 0) == -1);
+    CHECK(*bad.dorun == FALSE);
+
     /* Calling ec_wait_thread / ec_stop before ec_run reports no active thread
        and resets *parcel->dorun to FALSE. */
     CHECK(ec_wait_thread(parcel, 0) == 1);
@@ -184,14 +224,23 @@ static void test_lifecycle_and_thread(void)
     *parcel->dorun = FALSE;
     CHECK(ec_run(parcel) != 0);
     CHECK(ec_run(parcel) == 0);
-    CHECK(ec_wait_thread(parcel, 2000) == 1);
+    CHECK(ec_wait_thread(parcel, -1) == 1);
     CHECK(ec_wait_thread(parcel, 0) == 1);
     CHECK(*parcel->isprocess == FALSE);
 
-    /* Run 2: ec_run followed by ec_stop joins cleanly. */
+    /* Run 2: ec_run followed by ec_stop(-1) joins cleanly across all POSIX/Win32 targets. */
+    CHECK(ec_run(parcel) != 0);
+    CHECK(ec_stop(parcel, -1) == 1);
+    CHECK(*parcel->dorun == FALSE);
+
+#if defined(_WIN32) || defined(DECOTOFUSOEM_HAVE_PTHREAD_CLOCKJOIN_NP) || defined(DECOTOFUSOEM_HAVE_PTHREAD_TIMEDJOIN_NP)
+    /* Run 3: timed wait/stop when supported by the target platform. */
+    CHECK(ec_run(parcel) != 0);
+    CHECK(ec_wait_thread(parcel, 2000) == 1);
     CHECK(ec_run(parcel) != 0);
     CHECK(ec_stop(parcel, 2000) == 1);
     CHECK(*parcel->dorun == FALSE);
+#endif
 
     ec_free_parcel(parcel);
   }
@@ -204,14 +253,33 @@ static void test_lifecycle_and_thread(void)
   {
     *parcel2->cycletime = 1000000;
     *parcel2->dorun = FALSE;
+    *parcel2->isprocess = TRUE;
     CHECK(ec_run(parcel2) != 0);
 #if defined(_WIN32)
     CHECK(*(HANDLE *)parcel2->thread != NULL);
     CHECK(WaitForSingleObject(*(HANDLE *)parcel2->thread, 2000) == WAIT_OBJECT_0);
 #else
     {
-      struct timespec  delay = { 0, 20000000L };
-      (void)nanosleep(&delay, NULL);
+      int              tries;
+      struct timespec  step = { 0, 1000000L };
+
+      for(tries = 0; tries < 2000; tries++)
+      {
+#if defined(__GNUC__) || defined(__clang__)
+        if(__atomic_load_n(parcel2->isprocess, __ATOMIC_ACQUIRE) == FALSE)
+        {
+          break;
+        }
+#else
+        if(*(const volatile boolean *)parcel2->isprocess == FALSE)
+        {
+          break;
+        }
+#endif
+        (void)nanosleep(&step, NULL);
+      }
+      CHECK(*parcel2->isprocess == FALSE);
+      (void)nanosleep(&step, NULL);
     }
 #endif
     ec_free_parcel(parcel2);

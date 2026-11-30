@@ -39,8 +39,12 @@
        ec_free_context().
    F4  osal_thread_create_rt() on win32 (SOEM/osal/win32/osal.c:145-156)
        returns the result of SetThreadPriority() after CreateThread(), so a
-       priority failure reports 0 even when the thread is running. ec_run()
-       therefore validates the handle it produced.
+       priority failure reports 0 even when the thread is running, while SOEM's
+       Linux osal_thread_create_rt() (SOEM/osal/linux/osal.c:99-124) checks
+       pthread_create() with (ret < 0) even though pthread_create() returns
+       positive errno values on failure. ec_run() therefore creates the thread
+       directly on Windows and POSIX targets and treats real-time priority
+       elevation as best-effort.
    F5  osal_usleep() takes a uint32 number of microseconds (SOEM/osal/osal.h:96,
        SOEM/osal/win32/osal.c:74), so a negative sleep length wraps into an
        enormous delay. osal_monotonic_sleep() on win32 takes an absolute
@@ -54,10 +58,9 @@
        Windows and Linux and releases them via osal_free(). */
 
 /* SOEM 2.0 uses struct timespec / clock_gettime on the ELF targets, which
-   only come from <time.h>; TIMER_ABSTIME / clock_nanosleep come from
-   <pthread.h>. pthread_timedjoin_np() and pthread_tryjoin_np(), used by
-   ec_wait_thread(), are GNU extensions and require _GNU_SOURCE before any
-   system header is included. */
+   only come from <time.h>; TIMER_ABSTIME / clock_nanosleep and the GNU pthread
+   join extensions come from <pthread.h> when _GNU_SOURCE is defined before
+   any system header is included. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -68,11 +71,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
-#include <net/if.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include <net/if.h>
+#if !defined(DECOTOFUSOEM_CMAKE_CONFIGURED) && defined(__GLIBC__)
+#define DECOTOFUSOEM_HAVE_PTHREAD_TRYJOIN_NP 1
+#define DECOTOFUSOEM_HAVE_PTHREAD_TIMEDJOIN_NP 1
+#if (__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30)
+#define DECOTOFUSOEM_HAVE_PTHREAD_CLOCKJOIN_NP 1
+#endif
+#endif
 #endif
 
 #include "decotofusoem.h"
@@ -93,8 +107,8 @@
 #define EC_SLEEP_SLICE_NSEC     (50LL * EC_NSEC_PER_MSEC)
 #define EC_SLEEP_SLICE_USEC     50000LL
 
-/* Stack size of the cyclic thread, the size the SOEM examples use. */
-#define ECAT_THREAD_STACKSIZE   128000
+/* Stack size of the cyclic thread, page-aligned >= 128 KiB. */
+#define ECAT_THREAD_STACKSIZE   131072
 
 /* Max cyclic mailbox messages handled per EtherCAT cycle (SOEM ec_sample). */
 #define ECAT_MBX_HANDLER_LIMIT  4
@@ -105,7 +119,7 @@
 #define EC_SYNC_ERROR_SCALE     100     /* ns of drift per integrator step */
 #define EC_SYNC_INTEGRATOR_DIV  20      /* leak factor of the integrator   */
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #define EC_THREAD_STORAGE_SIZE \
   (sizeof(pthread_t) > sizeof(OSAL_THREAD_HANDLE) ? sizeof(pthread_t) : sizeof(OSAL_THREAD_HANDLE))
 #else
@@ -198,6 +212,57 @@ static void ec_free_blocks(void * object, const ec_blockt * table, size_t rows)
 }
 
 /* -------------------------------------------------------------------static
+   Atomic cross-thread accessors for parcel fields shared with the JVM.    */
+
+static boolean ec_atomic_load_bool(const boolean * p)
+{
+#if defined(_MSC_VER)
+  return (boolean)ReadAcquire8((const volatile CHAR *)p);
+#elif defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+  return *(const volatile boolean *)p;
+#endif
+}
+
+static void ec_atomic_store_bool(boolean * p, boolean value)
+{
+#if defined(_MSC_VER)
+  WriteRelease8((volatile CHAR *)p, (CHAR)value);
+#elif defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(p, value, __ATOMIC_RELEASE);
+#else
+  *(volatile boolean *)p = value;
+#endif
+}
+
+static void ec_atomic_store_int(int * p, int value)
+{
+#if defined(_MSC_VER)
+  WriteRelease((volatile LONG *)p, (LONG)value);
+#elif defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(p, value, __ATOMIC_RELEASE);
+#else
+  *(volatile int *)p = value;
+#endif
+}
+
+static int64 ec_atomic_load_int64(int64 * p)
+{
+#if defined(_MSC_VER)
+#if defined(_M_IX86)
+  return (int64)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+#else
+  return (int64)ReadAcquire64((const volatile LONG64 *)p);
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+  return *(const volatile int64 *)p;
+#endif
+}
+
+/* -------------------------------------------------------------------static
    Thread handle helpers                                                   */
 
 #if defined(_WIN32)
@@ -212,7 +277,7 @@ static void ec_thread_clear(ecx_parcelt * parcel)
   *parcel->thread = NULL;
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 
 /* In SOEM's linux OSAL, OSAL_THREAD_HANDLE is "pthread_t *", so parcel->thread
    is accessed through memcpy to match pthread_create()/pthread_join() without
@@ -225,9 +290,18 @@ static pthread_t ec_thread_load(const ecx_parcelt * parcel)
   return thread;
 }
 
+static void ec_thread_store(ecx_parcelt * parcel, pthread_t thread)
+{
+  memcpy(parcel->thread, &thread, sizeof(thread));
+}
+
 static int ec_thread_is_active(const ecx_parcelt * parcel)
 {
-  return ec_thread_load(parcel) != (pthread_t)0;
+  pthread_t  thread = ec_thread_load(parcel);
+  pthread_t  zero;
+
+  memset(&zero, 0, sizeof(zero));
+  return memcmp(&thread, &zero, sizeof(zero)) != 0;
 }
 
 static void ec_thread_clear(ecx_parcelt * parcel)
@@ -346,11 +420,11 @@ void ec_free_parcel(ecx_parcelt * parcel)
         (void)CloseHandle(handle);
         ec_thread_clear(parcel);
       }
-#elif defined(__linux__)
-      pthread_t  thread = ec_thread_load(parcel);
-
-      if(thread != (pthread_t)0)
+#elif defined(__linux__) || defined(__APPLE__)
+      if(ec_thread_is_active(parcel))
       {
+        pthread_t  thread = ec_thread_load(parcel);
+
         (void)pthread_detach(thread);
         ec_thread_clear(parcel);
       }
@@ -436,7 +510,7 @@ static void ec_timer_start(ec_timert * timer)
 }
 
 static void ec_timer_sleep(ec_timert * timer, int64 nsec,
-                           const volatile boolean * dorun)
+                           const boolean * dorun)
 {
   struct timespec  now;
 
@@ -464,7 +538,7 @@ static void ec_timer_sleep(ec_timert * timer, int64 nsec,
     struct timespec        slice;
     const struct timespec *target;
 
-    if(dorun != NULL && !*dorun)
+    if(dorun != NULL && !ec_atomic_load_bool(dorun))
     {
       return;
     }
@@ -472,8 +546,17 @@ static void ec_timer_sleep(ec_timert * timer, int64 nsec,
     ec_timespec_add(&slice, EC_SLEEP_SLICE_NSEC);
     target = ec_timespec_le(&timer->deadline, &slice) ? &timer->deadline : &slice;
 #if defined(__linux__)
-    while(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, target, NULL) == EINTR)
     {
+      int  rc;
+
+      do
+      {
+        rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, target, NULL);
+      } while(rc == EINTR && (dorun == NULL || ec_atomic_load_bool(dorun)));
+      if(rc != 0)
+      {
+        return;
+      }
     }
 #else
     {
@@ -502,7 +585,7 @@ static void ec_timer_start(ec_timert * timer)
 }
 
 static void ec_timer_sleep(ec_timert * timer, int64 nsec,
-                           const volatile boolean * dorun)
+                           const boolean * dorun)
 {
   int64  remaining_usec;
 
@@ -520,7 +603,7 @@ static void ec_timer_sleep(ec_timert * timer, int64 nsec,
   {
     int64  step_usec;
 
-    if(dorun != NULL && !*dorun)
+    if(dorun != NULL && !ec_atomic_load_bool(dorun))
     {
       return;
     }
@@ -639,25 +722,25 @@ static void ec_sync(int64 reftime, int64 cycletime, int64 * offsettime,
 
 #if defined(_WIN32)
 static DWORD WINAPI ecatthread(LPVOID ptr)
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 static void * ecatthread(void * ptr)
 #else
 static OSAL_THREAD_FUNC_RT ecatthread(void * ptr)
 #endif
 {
-  ecx_parcelt *      parcel = (ecx_parcelt *)ptr;
-  ecx_contextt *     context;
-  volatile int *     wkc;
-  volatile int64 *   cycletime;
-  volatile boolean * dorun;
-  volatile boolean * isprocess;
-  int64 *            dctime;
-  uint8 *            hasdc;
-  int                last_wkc;
-  int64              cycle;
-  int64              toff     = 0;
-  int64              integral = 0;
-  ec_timert          timer;
+  ecx_parcelt *   parcel = (ecx_parcelt *)ptr;
+  ecx_contextt *  context;
+  int *           wkc;
+  int64 *         cycletime;
+  boolean *       dorun;
+  boolean *       isprocess;
+  int64 *         dctime;
+  boolean *       hasdc;
+  int             last_wkc;
+  int64           cycle;
+  int64           toff     = 0;
+  int64           integral = 0;
+  ec_timert       timer;
 
   /* Every pointer of the parcel has to be there: this thread runs inside the
      JVM process, so a fault here takes DecoTofu down with it. */
@@ -677,39 +760,37 @@ static OSAL_THREAD_FUNC_RT ecatthread(void * ptr)
 
   ec_timer_start(&timer);
 
-  if(*dorun)
+  if(ec_atomic_load_bool(dorun))
   {
-    *isprocess = TRUE;
+    ec_atomic_store_bool(isprocess, TRUE);
     ecx_send_processdata(context);
     for(;;)
     {
       last_wkc = ecx_receive_processdata(context, EC_TIMEOUTRET);
-      *wkc = last_wkc;
-      *isprocess = FALSE;
-      if(!*dorun)
+      ec_atomic_store_int(wkc, last_wkc);
+      ec_atomic_store_bool(isprocess, FALSE);
+      if(!ec_atomic_load_bool(dorun))
       {
         break;
       }
 
       if(last_wkc > 0 && context->grouplist[0].mbxstatus != NULL
-         && context->grouplist[0].mbxtxqueue.mbxmutex != NULL)
+         && context->grouplist[0].mbxtxqueue.mbxmutex != NULL
+         && context->mbxpool.mbxmutex != NULL)
       {
         (void)ecx_mbxhandler(context, 0, ECAT_MBX_HANDLER_LIMIT);
       }
 
-      cycle = *cycletime;
-      ec_timer_sleep(&timer, ec_cycle_step(cycle, toff), dorun);
-      if(!*dorun)
-      {
-        break;
-      }
-
-      *isprocess = TRUE;
-      if(*hasdc)
+      cycle = ec_atomic_load_int64(cycletime);
+      if(ec_atomic_load_bool(hasdc))
       {
         if(last_wkc > 0)
         {
           ec_sync(*dctime, cycle, &toff, &integral);
+        }
+        else
+        {
+          toff = 0;
         }
       }
       else
@@ -717,15 +798,23 @@ static OSAL_THREAD_FUNC_RT ecatthread(void * ptr)
         toff = 0;
         integral = 0;
       }
+
+      ec_timer_sleep(&timer, ec_cycle_step(cycle, toff), dorun);
+      if(!ec_atomic_load_bool(dorun))
+      {
+        break;
+      }
+
+      ec_atomic_store_bool(isprocess, TRUE);
       ecx_send_processdata(context);
     }
   }
-  *isprocess = FALSE;
+  ec_atomic_store_bool(isprocess, FALSE);
 
 done:
 #if defined(_WIN32)
   return 0;
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
   return NULL;
 #else
   return;
@@ -742,13 +831,83 @@ int ec_run(ecx_parcelt * parcel)
   {
     return 0;
   }
-  /* Clear the handle first, then trust the handle and not the return value
-     (fact F4). The cast avoids C4152 function-pointer conversion warnings
-     when passing the entry point through osal_thread_create_rt(). */
+  /* Clear the handle first, then create the thread directly on Windows and
+     POSIX targets (fact F4) with real-time priority as best-effort. */
   ec_thread_clear(parcel);
+#if defined(_WIN32)
+  {
+    HANDLE  handle = CreateThread(NULL, (SIZE_T)ECAT_THREAD_STACKSIZE,
+                                  ecatthread, parcel, 0, NULL);
+
+    if(handle == NULL)
+    {
+      return 0;
+    }
+    *parcel->thread = handle;
+    (void)SetThreadPriority(handle, THREAD_PRIORITY_TIME_CRITICAL);
+    return 1;
+  }
+#elif defined(__linux__) || defined(__APPLE__)
+  {
+    pthread_attr_t  attr;
+    pthread_t       thread;
+    size_t          stack_size = ECAT_THREAD_STACKSIZE;
+    long            min_stack  = -1L;
+    long            page_size  = -1L;
+    int             rc;
+
+#ifdef _SC_THREAD_STACK_MIN
+    min_stack = sysconf(_SC_THREAD_STACK_MIN);
+#elif defined(PTHREAD_STACK_MIN)
+    min_stack = (long)PTHREAD_STACK_MIN;
+#endif
+#ifdef _SC_PAGESIZE
+    page_size = sysconf(_SC_PAGESIZE);
+#endif
+    if(min_stack > 0 && (size_t)min_stack > stack_size)
+    {
+      stack_size = (size_t)min_stack;
+    }
+    if(page_size > 0)
+    {
+      size_t  ps  = (size_t)page_size;
+      size_t  rem = stack_size % ps;
+
+      if(rem != 0 && stack_size <= SIZE_MAX - (ps - rem))
+      {
+        stack_size += (ps - rem);
+      }
+    }
+
+    if(pthread_attr_init(&attr) != 0)
+    {
+      return 0;
+    }
+    (void)pthread_attr_setstacksize(&attr, stack_size);
+    rc = pthread_create(&thread, &attr, ecatthread, parcel);
+    (void)pthread_attr_destroy(&attr);
+    if(rc != 0)
+    {
+      ec_thread_clear(parcel);
+      return 0;
+    }
+    ec_thread_store(parcel, thread);
+#if defined(__linux__)
+    {
+      struct sched_param  schparam;
+
+      memset(&schparam, 0, sizeof(schparam));
+      schparam.sched_priority = 40;
+      (void)pthread_setschedparam(thread, SCHED_FIFO, &schparam);
+    }
+#endif
+    return 1;
+  }
+#else
   (void)osal_thread_create_rt(parcel->thread, ECAT_THREAD_STACKSIZE,
                               (void *)(uintptr_t)&ecatthread, parcel);
   return ec_thread_is_active(parcel);
+#endif
 }
 
 /* Wait until the cyclic thread left ecatthread(), for at most timeoutMillis
@@ -758,13 +917,15 @@ int ec_run(ecx_parcelt * parcel)
    context has to wait this first.
 
    Returns 1 when the thread is known to have left ecatthread() - the handle is
-   released, so calling it twice answers 1 -, 0 when the thread is still
-   running, and -1 when this build can not wait the thread of the platform. */
+   released, so calling it twice answers 1 -, 0 when the thread timed out and
+   is still running, and -1 on invalid arguments, OS wait failure, or when this
+   build can not perform the requested wait on the target platform. */
 int ec_wait_thread(ecx_parcelt * parcel, int timeoutMillis)
 {
 #if defined(_WIN32)
   HANDLE  handle;
   DWORD   millis;
+  DWORD   wait_res;
 
   if(parcel == NULL || parcel->thread == NULL)
   {
@@ -777,9 +938,14 @@ int ec_wait_thread(ecx_parcelt * parcel, int timeoutMillis)
     return 1;
   }
   millis = (timeoutMillis < 0) ? INFINITE : (DWORD)timeoutMillis;
-  if(WaitForSingleObject(handle, millis) != WAIT_OBJECT_0)
+  wait_res = WaitForSingleObject(handle, millis);
+  if(wait_res == WAIT_TIMEOUT)
   {
     return 0;
+  }
+  if(wait_res != WAIT_OBJECT_0)
+  {
+    return -1;
   }
   /* ec_run() owns the handle CreateThread() handed back and nothing in SOEM
      closes it, so closing it here is also what keeps one kernel object from
@@ -787,37 +953,69 @@ int ec_wait_thread(ecx_parcelt * parcel, int timeoutMillis)
   (void)CloseHandle(handle);
   ec_thread_clear(parcel);
   return 1;
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
   pthread_t  thread;
+  int        rc;
 
   if(parcel == NULL || parcel->thread == NULL)
   {
     return -1;
   }
-  thread = ec_thread_load(parcel);
-  if(thread == (pthread_t)0)
+  if(!ec_thread_is_active(parcel))
   {
     return 1;
   }
+  thread = ec_thread_load(parcel);
   if(timeoutMillis < 0)
   {
-    if(pthread_join(thread, NULL) != 0)
+    rc = pthread_join(thread, NULL);
+    if(rc != 0)
     {
-      return 0;
+      return -1;
     }
     ec_thread_clear(parcel);
     return 1;
   }
-#if defined(__GLIBC__)
   if(timeoutMillis == 0)
   {
-    if(pthread_tryjoin_np(thread, NULL) != 0)
+#if defined(DECOTOFUSOEM_HAVE_PTHREAD_TRYJOIN_NP)
+    rc = pthread_tryjoin_np(thread, NULL);
+    if(rc == EBUSY)
     {
       return 0;
+    }
+    if(rc != 0)
+    {
+      return -1;
+    }
+    ec_thread_clear(parcel);
+    return 1;
+#else
+    return -1;
+#endif
+  }
+#if defined(DECOTOFUSOEM_HAVE_PTHREAD_CLOCKJOIN_NP)
+  {
+    struct timespec  deadline;
+
+    if(clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+    {
+      return -1;
+    }
+    ec_timespec_add(&deadline, (int64)timeoutMillis * EC_NSEC_PER_MSEC);
+    rc = pthread_clockjoin_np(thread, NULL, CLOCK_MONOTONIC, &deadline);
+    if(rc == ETIMEDOUT || rc == EBUSY)
+    {
+      return 0;
+    }
+    if(rc != 0)
+    {
+      return -1;
     }
     ec_thread_clear(parcel);
     return 1;
   }
+#elif defined(DECOTOFUSOEM_HAVE_PTHREAD_TIMEDJOIN_NP)
   {
     struct timespec  deadline;
 
@@ -826,10 +1024,14 @@ int ec_wait_thread(ecx_parcelt * parcel, int timeoutMillis)
       return -1;
     }
     ec_timespec_add(&deadline, (int64)timeoutMillis * EC_NSEC_PER_MSEC);
-    if(pthread_timedjoin_np(thread, NULL, &deadline) != 0)
+    rc = pthread_timedjoin_np(thread, NULL, &deadline);
+    if(rc == ETIMEDOUT || rc == EBUSY)
     {
-      /* ETIMEDOUT: the thread is still inside ecatthread(). */
       return 0;
+    }
+    if(rc != 0)
+    {
+      return -1;
     }
     ec_thread_clear(parcel);
     return 1;
@@ -838,7 +1040,7 @@ int ec_wait_thread(ecx_parcelt * parcel, int timeoutMillis)
   return -1;
 #endif
 #else
-  /* macOS / rtk / other targets give no portable timed-join here: the caller
+  /* rtk / other targets give no portable timed-join here: the caller
      falls back to waiting longer than one cycle. */
   (void)parcel;
   (void)timeoutMillis;
@@ -970,7 +1172,7 @@ int ec_stop(ecx_parcelt * parcel, int timeoutMillis)
   }
   if(parcel->dorun != NULL)
   {
-    *((volatile boolean *)parcel->dorun) = FALSE;
+    ec_atomic_store_bool(parcel->dorun, FALSE);
   }
   return ec_wait_thread(parcel, timeoutMillis);
 }
