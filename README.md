@@ -1,36 +1,53 @@
 # DecoTofu-SOEM
 
+Native shared library (`decotofusoem.dll` / `libdecotofusoem.so` / `libdecotofusoem.dylib`) bridging [DecoTofu](https://github.com/mizoguch-ken/DecoTofu) (`jnr-ffi`) and **Simple Open EtherCAT Master (SOEM 2.0)**.
+[DecoTofu](https://github.com/mizoguch-ken/DecoTofu)（`jnr-ffi`）と **Simple Open EtherCAT Master (SOEM 2.0)** ライブラリを接続するネイティブ共有ライブラリ（Windows: `decotofusoem.dll`、Linux: `libdecotofusoem.so`、macOS: `libdecotofusoem.dylib`）です。
+
+---
+
+## Table of Contents / 目次
+
+- [Overview / 概要](#overview--概要)
+- [Prerequisites / ビルド要件](#prerequisites--ビルド要件)
+- [Building & Installation / ビルドとインストール](#building--installation--ビルドとインストール)
+- [Testing / テスト (`CTest`)](#testing--テスト-ctest)
+- [Using with DecoTofu & Troubleshooting / DecoTofu での利用とトラブルシューティング](#using-with-decotofu--troubleshooting--decotofu-での利用とトラブルシューティング)
+- [Architecture & ABI / アーキテクチャと ABI](#architecture--abi--アーキテクチャと-abi)
+- [Licenses / ライセンス](#licenses--ライセンス)
+
+---
+
 ## Overview / 概要
 
-* **DecoTofu-SOEM** is the native shared library (`decotofusoem.dll` on Windows, `libdecotofusoem.so` on Linux, `libdecotofusoem.dylib` on macOS) that bridges [DecoTofu](https://github.com/mizoguch-ken/DecoTofu) (`jnr-ffi`) and the **Simple Open EtherCAT Master (SOEM 2.0)** library.
-* **DecoTofu-SOEM** は、[DecoTofu](https://github.com/mizoguch-ken/DecoTofu)（`jnr-ffi`）と **Simple Open EtherCAT Master (SOEM 2.0)** ライブラリを接続するネイティブ共有ライブラリ（Windows: `decotofusoem.dll`、Linux: `libdecotofusoem.so`、macOS: `libdecotofusoem.dylib`）です。
-* It links SOEM statically, re-exports SOEM's `ecx_*` / `ec_*` functions through a single canonical symbol table (`decotofu/decotofusoem.exports`), installs a public C header (`decotofu/decotofusoem.h`) and CMake package config, and provides 17 C shim functions for heap-allocated SOEM contexts, Distributed Clocks (DC) cyclic process data and mailbox handling, clean thread termination, ABI introspection, and safe network adapter enumeration.
-* SOEM を静的リンクした上で、単一のシンボル定義ファイル（`decotofu/decotofusoem.exports`）から SOEM 関数を再エクスポートし、公開 C ヘッダ（`decotofu/decotofusoem.h`）および CMake パッケージ設定ファイル、さらにヒープ上でのコンテキスト管理、DC（Distributed Clocks）同期およびサイクリックメールボックス処理付き周期プロセスデータ通信スレッド、安全なスレッド終了待機、ABI イントロスペクション、およびネットワークアダプタ列挙を行う 17 個の C シム関数を提供します。
+* **DecoTofu-SOEM (`2.0.0`)** statically links upstream **SOEM 2.0**, re-exports SOEM's `ecx_*` / `ec_*` API alongside 17 C shim functions through a canonical 117-symbol export table ([decotofu/decotofusoem.exports](decotofu/decotofusoem.exports)), and provides an installable C header ([decotofu/decotofusoem.h](decotofu/decotofusoem.h)) and CMake package target (`decotofusoem::decotofusoem`).
+* **DecoTofu-SOEM (`2.0.0`)** は **SOEM 2.0** を静的リンクし、117 個の正規シンボル表（[decotofu/decotofusoem.exports](decotofu/decotofusoem.exports)）を通じて SOEM API（100 関数）と 17 個の C シム関数を再エクスポートします。公開ヘッダ（[decotofu/decotofusoem.h](decotofu/decotofusoem.h)）および CMake パッケージ（`decotofusoem::decotofusoem`）としてインストール可能です。
+* The 17 C shim functions implement heap-allocated `ecx_contextt` / `ecx_parcelt` management, redundant port access, a cyclic process data thread (`ecatthread`) with SOEM 2.0 cyclic mailbox servicing (`ecx_mbxhandler`), Distributed Clocks (DC) PI drift compensation (`ec_sync`), interruptible monotonic cycle sleep (`ec_timer_sleep`), clean timed thread shutdown (`ec_wait_thread` / `ec_stop`), safe network adapter enumeration (`ec_adapters`), and FFI ABI introspection (`ec_version`, `ec_sizeof_*`, `ec_max_*`).
+* 17 個のシム関数により、ヒープ上のコンテキスト／パーセル管理、冗長ポート取得、DC 同期補正（`ec_sync`）＆サイクリックメールボックス処理（`ecx_mbxhandler`）付き周期スレッド、タイムアウト付き安全停止、ネットワークアダプタ列挙、および FFI ABI サイズ検証を提供します。
 
 ---
 
 ## Prerequisites / ビルド要件
 
-* **CMake**: 3.28 or later (`CMAKE_BUILD_TYPE` defaults to `Release` if not specified).
-  * **CMake**: 3.28 以上（`CMAKE_BUILD_TYPE` 未指定時は自動的に `Release` が選択されます）。
-* **SOEM Source Tree**: Download or clone the [Simple Open EtherCAT Master (SOEM)](https://github.com/OpenEtherCATsociety/SOEM) source code into the `SOEM/` directory at the root of this repository.
-  * **SOEM ソースコード**: [Simple Open EtherCAT Master (SOEM)](https://github.com/OpenEtherCATsociety/SOEM) を取得し、本リポジトリ直下の `SOEM/` ディレクトリに配置してください。
-* **Platform Compilers & Libraries / プラットフォーム別要件**:
-  * **Windows**: Visual Studio (MSVC / `nmake`) and [Npcap](https://npcap.com/) installed in **WinPcap API-compatible Mode**.
-    * **Windows**: Visual Studio（MSVC / `nmake`）および **WinPcap API 互換モードでインストールした Npcap**。
-  * **Linux**: GCC or Clang, `make`, `pthread`, and `rt` (build SOEM static library with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON`).
-    * **Linux**: GCC または Clang、`make`、`pthread`、`rt`（`SOEM` 静的ライブラリは `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` を付けてビルドしてください）。
-  * **macOS**: Xcode Command Line Tools (`clang`, `make`), `pthread`, and `pcap` (upstream SOEM 2.0 provides `win32`/`linux`/`rtk` backends; macOS builds require a macOS-enabled SOEM fork/backend).
-    * **macOS**: Xcode Command Line Tools（`clang`, `make`）、`pthread`、`pcap`（本家 SOEM 2.0 が標準提供するのは `win32`/`linux`/`rtk` バックエンドのため、macOS でビルドする場合は macOS 対応バックエンドを含む SOEM ツリーが必要です）。
+* **CMake**: **3.28** or later ([CMakeLists.txt](CMakeLists.txt); `CMAKE_BUILD_TYPE` defaults to `Release` for single-config generators when unset).
+  * **CMake**: **3.28** 以上（シングルコンフィグ生成時は未指定で `Release` になります）。
+* **SOEM Source Tree**: Clone or extract [OpenEtherCATsociety/SOEM](https://github.com/OpenEtherCATsociety/SOEM) (2.0) into the `SOEM/` directory at the repository root.
+  * **SOEM ソースコード**: [OpenEtherCATsociety/SOEM](https://github.com/OpenEtherCATsociety/SOEM)（2.0）をリポジトリ直下の `SOEM/` ディレクトリに配置してください。
+* **Platform Requirements / プラットフォーム別要件**:
+  * **Windows (`x64` / `x86`)**: Visual Studio (MSVC / `nmake`) and [Npcap](https://npcap.com/) installed in **WinPcap API-compatible Mode**. Windows **ARM64** is explicitly rejected by [CMakeLists.txt](CMakeLists.txt) because bundled WinPcap/Npcap import libraries are only provided for `x86` and `x64`.
+    * **Windows (`x64` / `x86`)**: Visual Studio（MSVC / `nmake`）および **WinPcap API 互換モードでインストールした Npcap** が必要です（同梱 WinPcap/Npcap ライブラリが x86/x64 のみのため ARM64 は非対応です）。
+  * **Linux**: GCC or Clang, `make`, `pthread`, and `rt` (build `SOEM` static library with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON`).
+    * **Linux**: GCC または Clang、`make`、`pthread`、`rt`（`SOEM` 静的ライブラリは `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` 付きでビルドしてください）。
+  * **macOS**: Xcode Command Line Tools (`clang`, `make`), `pthread`, and `pcap` (upstream SOEM 2.0 ships `win32`/`linux`/`rtk` backends; macOS builds require a macOS-enabled SOEM backend; Mach-O `ld` rejects `--version-script`, so defined symbols are exported globally on macOS).
+    * **macOS**: Xcode Command Line Tools、`pthread`、`pcap`（macOS 対応の SOEM バックエンドが必要。Mach-O の制約上、全定義シンボルがグローバルエクスポートされます）。
 
 ---
 
-## Building / ビルド手順
+## Building & Installation / ビルドとインストール
 
-### Windows (Visual Studio Command Prompt)
+### Windows (Visual Studio Developer Command Prompt)
 
-Open a **Visual Studio Developer Command Prompt** (x64 or x86 matching your target JDK) and run:
-対象の JDK（64-bit / 32-bit）に対応する **Visual Studio 開発者コマンドプロンプト** を開き、以下を実行します。
+Open a **Visual Studio Developer Command Prompt** matching your JDK architecture (`x64` or `x86`) and run:
+使用する JDK（64-bit / 32-bit）に合わせた **Visual Studio 開発者コマンドプロンプト** を開き、以下を実行します。
 
 ```bat
 REM 1. Build SOEM static library (SOEM/build/soem.lib)
@@ -49,22 +66,20 @@ nmake
 ctest --output-on-failure
 ```
 
-*(Multi-config Visual Studio generator / Visual Studio ジェネレータ使用時: `cmake --build . --config Release` / `ctest -C Release --output-on-failure`)*
+*(Multi-config Visual Studio generator / Visual Studio マルチコンフィグ利用時: `cmake --build . --config Release` / `ctest -C Release --output-on-failure`)*
 
 ### Linux
 
 ```bash
 # 1. Build SOEM static library with PIC (SOEM/build/libsoem.a)
 cd SOEM
-mkdir build
-cd build
+mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
 make
 
 # 2. Build DecoTofu-SOEM shared library & tests (build/libdecotofusoem.so)
 cd ../..
-mkdir build
-cd build
+mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 make
 ctest --output-on-failure
@@ -74,9 +89,31 @@ ctest --output-on-failure
 
 * **`SOEM_DIR`** (default: `<repo>/SOEM`): Path to the SOEM source tree. / SOEM ソースツリーへのパス。
 * **`SOEM_BUILD_DIR`** (default: `${SOEM_DIR}/build`): Path to the built SOEM static library (`soem.lib` / `libsoem.a`) and generated `ec_options.h`. / ビルド済み SOEM 出力ディレクトリ。
-* **`DECOTOFUSOEM_WARNINGS_AS_ERRORS`** (default: `ON`): Treat compiler warnings as errors (`/WX` / `-Werror`). / コンパイル警告をエラーとして扱う設定。
-* **Install (`cmake --install`)**: Installs the `decotofusoem` shared/import library, `decotofu/decotofusoem.h`, generated `decotofusoem_version.h`, bundled SOEM headers (`include/decotofusoem/soem/...`), and CMake package files (`decotofusoem::decotofusoem` via `decotofusoemConfig.cmake` / `decotofusoemConfigVersion.cmake` / `decotofusoemTargets.cmake`), making `find_package(decotofusoem)` self-contained.
-  * 共有ライブラリ・インポートライブラリ・公開ヘッダ（`decotofu/decotofusoem.h` および生成された `decotofusoem_version.h`）・同梱 SOEM ヘッダ（`include/decotofusoem/soem/...`）・CMake パッケージ設定（`find_package(decotofusoem)` 用）を自己完結する形でインストールします。
+* **`DECOTOFUSOEM_WARNINGS_AS_ERRORS`** (default: `ON`): Treat compiler warnings as errors (`/WX` on MSVC, `-Werror` on GCC/Clang). / 警告をエラーとして扱う設定。
+* **Install (`cmake --install build --prefix <dir>`)**: Installs the `decotofusoem` shared/import libraries, [decotofu/decotofusoem.h](decotofu/decotofusoem.h), generated `decotofusoem_version.h`, bundled SOEM headers (`include/decotofusoem/soem/...`), and self-contained CMake config files (`decotofusoem::decotofusoem` via `decotofusoemConfig.cmake` / `decotofusoemConfigVersion.cmake` / `decotofusoemTargets.cmake`).
+  * 共有ライブラリ・公開ヘッダ・バージョンヘッダ・同梱 SOEM ヘッダ・`find_package(decotofusoem)` 用 CMake ターゲットを一式インストールします。
+
+---
+
+## Testing / テスト (`CTest`)
+
+CTest executes two native test binaries defined in [CMakeLists.txt](CMakeLists.txt):
+
+| CTest Target / テスト名 | Binary / 実行ファイル | Coverage / 検証内容 |
+| :--- | :--- | :--- |
+| **`decotofusoem_unit`** | `test_decotofusoem_unit` ([tests/test_decotofusoem_unit.c](tests/test_decotofusoem_unit.c)) | `ec_sync` DC PI drift & windup clamping, cycle step logic, timespec/timer helpers, atomic acquire/release helpers, context/parcel zero-init, and version/ABI introspection<br>DC PI 補正・周期制御・タイマ計算・アトミック操作・コンテキスト初期化・ABI サイズ検証 |
+| **`decotofusoem_abi`** | `test_decotofusoem_abi` ([tests/test_decotofusoem_abi.c](tests/test_decotofusoem_abi.c)) | Dynamically loads `decotofusoem` (`LoadLibraryA` / `dlopen`), asserts all **117** symbols in [decotofu/decotofusoem.exports](decotofu/decotofusoem.exports) resolve, verifies `ec_version()` == `"2.0.0"`, and tests `ec_wait_thread` behavior<br>共有ライブラリの動的ロード・全 117 シンボル解決・バージョン文字列・スレッド待機検証 |
+
+---
+
+## Using with DecoTofu & Troubleshooting / DecoTofu での利用とトラブルシューティング
+
+* **Deployment in DecoTofu**: Copy `build/decotofusoem.dll` (or `Release/decotofusoem.dll`, `libdecotofusoem.so`, `libdecotofusoem.dylib`) into DecoTofu's runtime directory (such as `web/plugins/` or `web/`), then load it via **SOEM EtherCAT Monitor** (`Ctrl+Shift+M` → *Connection & Scan*) or JavaScript (`soem.load("web/plugins/decotofusoem.dll")`).
+  * **DecoTofu への配置**: ビルドした共有ライブラリを DecoTofu の作業ディレクトリまたは `web/plugins/` 等へ配置し、**SOEM EtherCAT モニタ**（`Ctrl+Shift+M`）または `soem.load(...)` から読み込みます。
+* **Adapter Enumeration vs `ecx_config_init()` ("No slaves found")**:
+  * Adapter enumeration (`ec_adapters()` / `soem.find_adapters()`) succeeds whenever Npcap/sockets work, even without hardware attached; `ecx_config_init()` fails when no slave answers Ethernet frames on the selected NIC.
+  * Check: **(1) Npcap** installed with **WinPcap API-compatible Mode** enabled; **(2) Permissions** (run with sufficient capture privileges — Administrator or Npcap admin-only setting off on Windows; `sudo` or `cap_net_raw,cap_net_admin=eip` on Linux); **(3) Architecture match** (x64 JDK requires x64 `decotofusoem.dll`); **(4) Physical NIC link** (plug straight into Slave 1 IN port without non-transparent L2/L3 routers or switches, avoid Hyper-V/VPN virtual adapters, wait for link-up). DecoTofu's **Probe Adapter** tool in the EtherCAT Monitor automates these checks.
+  * **通信開始時のスレーブ未検出チェック**: (1) WinPcap 互換モード有効の Npcap、(2) キャプチャ権限（Windows 権限 / Linux `CAP_NET_RAW`）、(3) x64/x86 の JDK 一致、(4) 物理 NIC のリンクアップ・直結配線を確認してください。
 
 ---
 
@@ -84,46 +121,64 @@ ctest --output-on-failure
 
 ### Canonical Export List (`decotofu/decotofusoem.exports`)
 
-* `decotofu/decotofusoem.exports` is the single source of truth for all 117 symbols exported by this library (17 shim functions implemented in `decotofu/decotofusoem.c` + 100 SOEM functions statically linked and re-exported).
-  * `decotofu/decotofusoem.exports` は、本ライブラリがエクスポートする全 117 シンボル（`decotofu/decotofusoem.c` で実装された 17 個のシム関数＋静的リンクされた SOEM から再エクスポートされる 100 個の関数）の単一の定義リストです。
-* DecoTofu resolves these symbols by name via `jnr-ffi` (`SoemLibrary.java`), and native C/C++ callers can include `decotofu/decotofusoem.h`, making this list the binary ABI contract.
-  * DecoTofu は `jnr-ffi`（`SoemLibrary.java`）を通じて、ネイティブ C/C++ 呼び出し側は `decotofu/decotofusoem.h` を通じてこれらのシンボルを参照するため、このリスト自体がバイナリ ABI となります。
-* At CMake configure time, CMake automatically generates:
-  * Windows: `${CMAKE_BINARY_DIR}/decotofusoem.def` (module definition file)
-  * Linux: `${CMAKE_BINARY_DIR}/decotofusoem.map` (GNU `ld` version script)
-  * Always edit `decotofu/decotofusoem.exports` directly—never edit the generated `.def` or `.map` files.
-  * CMake の構成時に Windows 用のモジュール定義ファイル（`decotofusoem.def`）や Linux 用のバージョンマップ（`decotofusoem.map`）が自動生成されます。シンボルを変更する際は生成ファイルではなく `decotofu/decotofusoem.exports` を編集してください。
+* [decotofu/decotofusoem.exports](decotofu/decotofusoem.exports) is the single source of truth for all **117** symbols exported by `decotofusoem` (**17** C shim functions implemented in [decotofu/decotofusoem.c](decotofu/decotofusoem.c) + **100** SOEM 2.0 `ec_*` / `ecx_*` functions statically linked and re-exported).
+  * [decotofu/decotofusoem.exports](decotofu/decotofusoem.exports) は `decotofusoem` がエクスポートする全 **117** シンボル（シム **17** 個＋SOEM 2.0 **100** 関数）の単一定義です。
+* DecoTofu resolves these symbols by name via `jnr-ffi` (`SoemLibrary`), and C/C++ callers include [decotofu/decotofusoem.h](decotofu/decotofusoem.h). CMake generates `${CMAKE_BINARY_DIR}/decotofusoem.def` (Windows) and `${CMAKE_BINARY_DIR}/decotofusoem.map` (Linux ELF `--version-script`) directly from `.exports`. Always edit [decotofu/decotofusoem.exports](decotofu/decotofusoem.exports) rather than generated linker scripts.
+  * Windows 用 `.def` と Linux 用 `.map` は CMake が自動生成するため、変更時は必ず [decotofu/decotofusoem.exports](decotofu/decotofusoem.exports) を編集してください。
+
+### `ecx_parcelt` ABI Layout
+
+```c
+typedef struct ecx_parcel {
+  ecx_contextt        *context;
+  OSAL_THREAD_HANDLE  *thread;
+  int                 *wkc;
+  int64               *cycletime;
+  boolean             *dorun;
+  boolean             *isprocess;
+} ecx_parcelt;
+```
+
+*(Field order is locked to DecoTofu's `SoemEtherCAT.ecx_parcelt` FFI struct layout; verified at load time alongside `ec_sizeof_*`, `EC_MAXSLAVE`, and `EC_MAXGROUP`.)*
 
 ### Shim Functions (`decotofu/decotofusoem.h` / `decotofu/decotofusoem.c`)
 
 | Function / 関数 | Description / 説明 |
 | :--- | :--- |
-| `ecx_contextt *ec_malloc_context(void)` | Allocates and zero-initializes a complete `ecx_contextt` structure (including its inlined `port`, `slavelist`, `grouplist`, `elist`, `idxstack`, `mbxpool`, etc.) and `port.redport` on the heap via `osal_malloc` (setting Linux `sockhandle`s to `-1`), rolling back completely on out-of-memory.<br>`osal_malloc` を用いてゼロ初期化された `ecx_contextt` と冗長ポート `port.redport` をヒープ上に確保します（Linux では未開通ソケット FD を `-1` で初期化、メモリ不足時は全解放して `NULL`）。 |
-| `void ec_free_context(ecx_contextt *context)` | Frees `context->port.redport` and `context`. Call after `ecx_close(context)` (which destroys `grouplist[lp].mbxtxqueue.mbxmutex` and `mbxpool.mbxmutex`). Do not replace `context->port.redport` with an external buffer.<br>`context->port.redport` および `context` を解放します（ミューテックスを破棄する `ecx_close(context)` の後に呼び出します）。`context->port.redport` を外部バッファで上書きしないでください。 |
-| `ecx_redportt *ec_redport(ecx_contextt *context)` | Returns `context->port.redport` (owned by `context`) for configuring redundant EtherCAT network interfaces (`ecx_init_redundant`).<br>冗長 EtherCAT ポート構成（`ecx_init_redundant`）のために `context` 所有の `context->port.redport` を返します。 |
-| `ecx_parcelt *ec_malloc_parcel(ecx_contextt *context)` | Allocates and zero-initializes an `ecx_parcelt` communication parcel sharing `context`, `thread`, `wkc`, `cycletime`, `dorun`, and `isprocess` between the JVM and the native cyclic thread.<br>JVM とネイティブ周期スレッド間で共有される `ecx_parcelt` パケット構造体をゼロ初期化して確保します。 |
-| `void ec_free_parcel(ecx_parcelt *parcel)` | Releases any unjoined thread handle (`CloseHandle` on Windows, `pthread_detach` on Linux/macOS), frees sub-fields of `parcel` (excluding `context`, which is owned separately), and frees `parcel` itself.<br>未解放のスレッドハンドル（Windows: `CloseHandle`、Linux/macOS: `pthread_detach`）と `parcel` の各サブフィールド（`context` を除く）を解放します。 |
-| `int ec_run(ecx_parcelt *parcel)` | Validates `parcel` and its inner pointers, guards against duplicate thread launches, and starts the cyclic EtherCAT process data thread (`ecatthread`) directly (`CreateThread` on Windows; `pthread_create` with a page-aligned stack `>= PTHREAD_STACK_MIN` and best-effort real-time priority on Linux/POSIX). Lifecycle calls on the same `parcel` must be serialized by the caller.<br>`parcel` と内部ポインタの妥当性および二重起動を検査した上で、`ecatthread` 周期スレッドをプラットフォーム API で直接起動します（Windows: `CreateThread`、Linux/POSIX: ページ境界アラインかつ `PTHREAD_STACK_MIN` 以上のスタックサイズ指定の `pthread_create` ＋ベストエフォートのリアルタイム優先度設定）。同一 `parcel` へのライフサイクル操作は呼び出し側で直列化してください。 |
-| `int ec_wait_thread(ecx_parcelt *parcel, int timeoutMillis)` | Waits for the cyclic thread started by `ec_run()` to exit cleanly after `*dorun = FALSE`. Uses `WaitForSingleObject` on Windows and `pthread_join` / `pthread_tryjoin_np` / `pthread_clockjoin_np` (`CLOCK_MONOTONIC`) / `pthread_timedjoin_np` on Linux (or `pthread_join` when `timeoutMillis < 0` on POSIX/macOS), returning `1` when exited/idle, `0` on timeout, and `-1` on invalid arguments, wait error, or unsupported timed wait.<br>`*dorun = FALSE` 設定後に周期スレッドが完全に終了するのを待機します（Windows: `WaitForSingleObject`、Linux: `pthread_join` / `pthread_tryjoin_np` / `pthread_clockjoin_np` (`CLOCK_MONOTONIC`) / `pthread_timedjoin_np`、macOS 等 POSIX: `timeoutMillis < 0` の `pthread_join`）。終了・未起動で `1`、タイムアウトで `0`、不正引数・待機エラー・タイムアウト待機非対応で `-1` を返します。 |
-| `int ec_stop(ecx_parcelt *parcel, int timeoutMillis)` | Requests shutdown (`*parcel->dorun = FALSE` with release semantics) and waits via `ec_wait_thread(parcel, timeoutMillis)` in a single call (`-1` when `parcel == NULL`).<br>リリース順序付きで停止要求（`*parcel->dorun = FALSE`）を書き込み、`ec_wait_thread(parcel, timeoutMillis)` による終了待機を 1 回で実行します（`parcel == NULL` の場合は `-1`）。 |
-| `ec_adaptert *ec_adapters(void)` | Safely enumerates network adapters in machine order into zero-initialized `osal_malloc` nodes with explicit OOM and NULL handling (Windows via `pcap_findalldevs`, Linux via `if_nameindex`).<br>マシンのネットワークアダプタ一覧（Windows: `pcap_findalldevs`、Linux: `if_nameindex`）を OOM/NULL 安全な検査付きのゼロ初期化ノードの連結リストで返します。 |
-| `void ec_free_adapters_list(ec_adaptert *adapter)` | Frees the linked list returned by `ec_adapters()`.<br>`ec_adapters()` が返したアダプタ連結リストを解放します。 |
-| `const char *ec_version(void)` | Returns the DecoTofu-SOEM library version string (e.g. `"2.0.0"`).<br>DecoTofu-SOEM ライブラリのバージョン文字列（例: `"2.0.0"`）を返します。 |
-| `size_t ec_sizeof_context(void)` | Returns `sizeof(ecx_contextt)` compiled into this shared library for FFI ABI verification.<br>FFI ABI レイアウト検証用に `sizeof(ecx_contextt)` を返します。 |
-| `size_t ec_sizeof_parcel(void)` | Returns `sizeof(ecx_parcelt)` compiled into this shared library for FFI ABI verification.<br>FFI ABI レイアウト検証用に `sizeof(ecx_parcelt)` を返します。 |
-| `size_t ec_sizeof_slave(void)` | Returns `sizeof(ec_slavet)` compiled into this shared library for FFI ABI verification.<br>FFI ABI レイアウト検証用に `sizeof(ec_slavet)` を返します。 |
-| `size_t ec_sizeof_group(void)` | Returns `sizeof(ec_groupt)` compiled into this shared library for FFI ABI verification.<br>FFI ABI レイアウト検証用に `sizeof(ec_groupt)` を返します。 |
-| `int ec_max_slave(void)` | Returns `EC_MAXSLAVE` compiled into SOEM.<br>SOEM に組み込まれた `EC_MAXSLAVE` を返します。 |
-| `int ec_max_group(void)` | Returns `EC_MAXGROUP` compiled into SOEM.<br>SOEM に組み込まれた `EC_MAXGROUP` を返します。 |
+| `ecx_contextt *ec_malloc_context(void)` | Allocates and zero-initializes `ecx_contextt` + `port.redport` via `osal_malloc` (initializes Linux `sockhandle`s to `-1`; rolls back on OOM).<br>`ecx_contextt` と `port.redport` をゼロ初期化して確保します（OOM 時は全解放）。 |
+| `void ec_free_context(ecx_contextt *context)` | Frees `context->port.redport` and `context`. Call after `ecx_close(context)` (do not replace `port.redport` externally).<br>`ecx_close(context)` 後に `port.redport` と `context` を解放します。 |
+| `ecx_redportt *ec_redport(ecx_contextt *context)` | Returns `context->port.redport` for `ecx_init_redundant()`.<br>冗長ポート構成用の `context->port.redport` を返します。 |
+| `ecx_parcelt *ec_malloc_parcel(ecx_contextt *context)` | Allocates zero-initialized `ecx_parcelt` sharing `context`, `thread`, `wkc`, `cycletime`, `dorun`, and `isprocess`.<br>JVM とネイティブスレッド間で共有する `ecx_parcelt` を確保します。 |
+| `void ec_free_parcel(ecx_parcelt *parcel)` | Releases any unjoined thread handle (`CloseHandle` / `pthread_detach`), sub-fields (excluding `context`), and `parcel`.<br>未終了スレッドハンドルと `parcel` の各要素を解放します。 |
+| `int ec_run(ecx_parcelt *parcel)` | Validates `parcel` pointers, prevents duplicate start, and spawns `ecatthread` (`CreateThread` on Windows; `pthread_create` with page-aligned stack `>= PTHREAD_STACK_MIN` and best-effort RT priority on POSIX). Caller must serialize lifecycle calls per `parcel`.<br>妥当性・二重起動検査後に `ecatthread` 周期スレッドを起動します（呼び出し側で直列化必須）。 |
+| `int ec_wait_thread(ecx_parcelt *parcel, int timeoutMillis)` | Waits for `ecatthread` exit (`WaitForSingleObject` on Windows; `pthread_join` / `pthread_tryjoin_np` / `pthread_clockjoin_np` / `pthread_timedjoin_np` on Linux; `pthread_join` for `timeoutMillis < 0` on POSIX/macOS). Returns `1` exited/idle, `0` timeout, `-1` error/unsupported.<br>周期スレッド終了を待機します（終了 `1`・タイムアウト `0`・エラー `-1`）。 |
+| `int ec_stop(ecx_parcelt *parcel, int timeoutMillis)` | Stores `*parcel->dorun = FALSE` with release semantics and calls `ec_wait_thread(parcel, timeoutMillis)` (`-1` if `parcel == NULL`).<br>停止要求を書き込み、スレッド終了待機まで一括実行します。 |
+| `ec_adaptert *ec_adapters(void)` | Safely enumerates network adapters in system order (`pcap_findalldevs` on Windows, `if_nameindex` on Linux) into `osal_malloc` nodes.<br>利用可能なネットワークアダプタ一覧の連結リストを返します。 |
+| `void ec_free_adapters_list(ec_adaptert *list)` | Frees the adapter list returned by `ec_adapters()`.<br>`ec_adapters()` が返したリストを解放します。 |
+| `const char *ec_version(void)` | Returns `DECOTOFUSOEM_VERSION_STRING` (`"2.0.0"`).<br>ライブラリバージョン文字列（`"2.0.0"`）を返します。 |
+| `size_t ec_sizeof_context(void)` | Returns `sizeof(ecx_contextt)` for FFI ABI verification.<br>`ecx_contextt` のバイトサイズを返します。 |
+| `size_t ec_sizeof_parcel(void)` | Returns `sizeof(ecx_parcelt)` for FFI ABI verification.<br>`ecx_parcelt` のバイトサイズを返します。 |
+| `size_t ec_sizeof_slave(void)` | Returns `sizeof(ec_slavet)` for FFI ABI verification.<br>`ec_slavet` のバイトサイズを返します。 |
+| `size_t ec_sizeof_group(void)` | Returns `sizeof(ec_groupt)` for FFI ABI verification.<br>`ec_groupt` のバイトサイズを返します。 |
+| `int ec_max_slave(void)` | Returns compiled `EC_MAXSLAVE` constant.<br>ビルド時の `EC_MAXSLAVE` を返します。 |
+| `int ec_max_group(void)` | Returns compiled `EC_MAXGROUP` constant.<br>ビルド時の `EC_MAXGROUP` を返します。 |
 
 ### Cyclic Thread & Distributed Clocks (`ecatthread` & `ec_sync`)
 
-* **Cyclic Mailbox Handling (`ecx_mbxhandler`)**: After receiving process data (`last_wkc > 0`) and when group 0 cyclic mailbox mapping (`mbxstatus`, `mbxtxqueue.mbxmutex`, and `mbxpool.mbxmutex`) is active, `ecatthread` services up to `4` SOEM 2.0 cyclic mailbox operations per cycle before sleeping.
-  * **サイクリックメールボックス処理 (`ecx_mbxhandler`)**: `last_wkc > 0` かつグループ 0 のサイクリックメールボックス（`mbxstatus`、`mbxtxqueue.mbxmutex`、および `mbxpool.mbxmutex`）が構成されている場合、スリープ前の空き時間で 1 周期あたり最大 `4` 件の `ecx_mbxhandler` 処理を実行します。
-* **PI Drift Compensation (`ec_sync`)**: When Distributed Clocks are active on the bus (`slavelist[0].hasdc`, populated by `ecx_configdc()`), `ec_sync` runs immediately after `ecx_receive_processdata` (before `ec_timer_sleep`) when `last_wkc > 0`, computing a signed phase correction (`delta`) against `EC_SYNC_REF_NSEC` (`50,000 ns`) using overflow-free modulo arithmetic and clamping integrator windup and offset output within `[-cycletime / 2, +cycletime / 2]`; if `last_wkc <= 0`, `toff` resets to `0` so frame loss does not latch a stale offset.
-  * **PI ドリフト補正 (`ec_sync`)**: バス上で DC（Distributed Clocks）が有効（`ecx_configdc()` により `slavelist[0].hasdc` が設定）な場合、`ecx_receive_processdata` 直後（`ec_timer_sleep` の前）で `last_wkc > 0` であれば、`EC_SYNC_REF_NSEC`（`50,000 ns`）を基準にオーバーフロー安全な剰余演算で位相誤差から補正量を算出し、積分ワインドアップと補正量を `[-cycletime / 2, +cycletime / 2]` にクランプして当周期のスリープへ即座に反映します（`last_wkc <= 0` の場合は `toff = 0` にリセットして通信断時の固定ドリフトを防止）。
-* **High-Resolution Interruptible Monotonic Sleep (`ec_timer_sleep`)**:
-  * **Linux & Windows**: Both maintain an absolute monotonic deadline (`clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` on Linux, checking `*dorun` on `EINTR` and aborting on unexpected errors; `osal_get_monotonic_time()` + `osal_monotonic_sleep()` on Windows) so sub-cycle OS jitter does not drift the schedule, while cycle overruns past the deadline resync cleanly to current monotonic time instead of bursting un-throttled catch-up frames. Normal cycles (`<= 50 ms`) wake once directly at `deadline`, while long cycle intervals sleep in `50 ms` slices checking `*dorun` via acquire loads so `ec_stop()` exits promptly.
-  * **高精度・中断可能スリープ (`ec_timer_sleep`)**: Linux（`clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)`、`EINTR` 復帰時の `*dorun` 再確認およびその他エラー時の中断付き）と Windows（`osal_get_monotonic_time()` + `osal_monotonic_sleep()`）の双方で絶対モノトニック時刻のデッドラインを維持してドリフトを抑えつつ、1周期を超える遅延時は現在時刻へ再同期して連続バーストを防ぎます。通常周期（50 ms 以下）では余分な起床なしで `deadline` まで直接待機し、長周期指定時は 50 ms スライスで acquire ロードにより `*dorun` を監視して即時停止可能にしています。
-* **Clean Cycle Exit**: `ecatthread` verifies `*dorun` before the first send, immediately after receive, and immediately after sleep so `*dorun = FALSE` terminates cleanly without emitting orphaned `ecx_send_processdata` frames on the wire.
-  * **クリーンな周期スレッド終了**: 送信前・受信直後・スリープ復帰直後の各時点で `*dorun` を確認し、`*dorun = FALSE` 時に未回収のプロセスデータフレームを送信することなく安全に終了します。
+* **Cyclic Mailbox Handling (`ecx_mbxhandler`)**: After receiving process data (`last_wkc > 0`) when group 0 cyclic mailbox mapping (`mbxstatus`, `mbxtxqueue.mbxmutex`, `mbxpool.mbxmutex`) is active, `ecatthread` services up to `4` (`ECAT_MBX_HANDLER_LIMIT`) cyclic mailbox operations per cycle before sleeping.
+  * **サイクリックメールボックス処理**: `last_wkc > 0` かつグループ 0 のサイクリックメールボックス構成時、スリープ前に 1 周期あたり最大 `4` 件の `ecx_mbxhandler` 処理を行います。
+* **PI Drift Compensation (`ec_sync`)**: When Distributed Clocks are active (`slavelist[0].hasdc` via `ecx_configdc()`) and `last_wkc > 0`, `ec_sync` computes phase error against `EC_SYNC_REF_NSEC` (`50,000 ns`) with overflow-free modulo arithmetic (`EC_SYNC_ERROR_SCALE = 100`, `EC_SYNC_INTEGRATOR_DIV = 20`) and clamps integrator/offset output within `[-cycletime / 2, +cycletime / 2]`; when `last_wkc <= 0`, `toff` resets to `0` so frame loss never latches a stale offset.
+  * **PI ドリフト補正 (`ec_sync`)**: DC 有効かつ `last_wkc > 0` 時、`EC_SYNC_REF_NSEC` (`50,000 ns`) 基準で位相補正量を算出し `[-cycletime / 2, +cycletime / 2]` にクランプします（通信断時は `toff = 0` リセット）。
+* **High-Resolution Interruptible Sleep (`ec_timer_sleep`)**: Maintains an absolute monotonic deadline (`clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` on Linux; `osal_get_monotonic_time()` + `osal_monotonic_sleep()` on Windows), resyncing cleanly after overruns without catch-up frame bursts. Normal cycles (`<= 50 ms`) wake directly at `deadline`; long intervals sleep in `50 ms` slices checking `*dorun` via acquire loads for prompt stop.
+  * **高精度中断可能スリープ**: Linux/Windows ともに絶対モノトニック時刻で周期を維持し、50 ms 超の長周期時は 50 ms スライスで `*dorun` を監視して即時停止可能にしています。
+* **Clean Exit**: `ecatthread` checks `*dorun` before send, after receive, and after sleep so `*dorun = FALSE` exits cleanly without emitting orphaned frames.
+  * **クリーン終了**: 送信前・受信後・スリープ後に `*dorun` を検査し、停止時に未回収フレームを送信しません。
+
+---
+
+## Licenses / ライセンス
+
+* **DecoTofu-SOEM Wrapper (`decotofu/`, `cmake/`, `tests/`)**: All rights and copyright to the DecoTofu-SOEM wrapper code are reserved by the author (`mizoguch-ken`).
+  * **DecoTofu-SOEM ラッパコード**: 著作権は作者（`mizoguch-ken`）に留保されます。
+* **SOEM (`SOEM/`, [SOEM/LICENSE.md](SOEM/LICENSE.md))**: Dual-licensed under **GPL-3.0** or a **Commercial License** (RT-Labs AB / Arthur Ketels / Speciaal Machinefabriek Ketels v.o.f.). Building or operating an EtherCAT network master also requires an EtherCAT Master License from Beckhoff Automation GmbH where applicable.
+  * **SOEM 本体 ([SOEM/LICENSE.md](SOEM/LICENSE.md))**: **GPL-3.0** または **商用ライセンス** のデュアルライセンスです（EtherCAT マスタ運用時の Beckhoff EtherCAT マスタライセンス要件にご注意ください）。
