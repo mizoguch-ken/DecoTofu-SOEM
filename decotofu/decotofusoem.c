@@ -97,6 +97,7 @@
    selects its Windows flavour on the WIN32 CMake defines for MSVC. */
 #if defined(_WIN32)
 #include <pcap.h>
+#include <timeapi.h>
 #endif
 
 /* Time units: everything SOEM handles is nanoseconds. */
@@ -741,6 +742,9 @@ static OSAL_THREAD_FUNC_RT ecatthread(void * ptr)
   int64           toff     = 0;
   int64           integral = 0;
   ec_timert       timer;
+#if defined(_WIN32)
+  MMRESULT        timer_res = TIMERR_NOCANDO;
+#endif
 
   /* Every pointer of the parcel has to be there: this thread runs inside the
      JVM process, so a fault here takes DecoTofu down with it. */
@@ -758,6 +762,13 @@ static OSAL_THREAD_FUNC_RT ecatthread(void * ptr)
   dctime    = &context->DCtime;
   hasdc     = &(context->slavelist[0].hasdc);
 
+#if defined(_WIN32)
+  /* SOEM's ecx_closenic() calls timeEndPeriod(1) on every close/probe while
+     osal_get_monotonic_time() only calls timeBeginPeriod(1) once; hold a 1 ms
+     period for this cyclic thread so SleepEx keeps 1 ms resolution across
+     adapter probes and restarts. */
+  timer_res = timeBeginPeriod(1);
+#endif
   ec_timer_start(&timer);
 
   if(ec_atomic_load_bool(dorun))
@@ -813,6 +824,10 @@ static OSAL_THREAD_FUNC_RT ecatthread(void * ptr)
 
 done:
 #if defined(_WIN32)
+  if(timer_res == TIMERR_NOERROR)
+  {
+    (void)timeEndPeriod(1);
+  }
   return 0;
 #elif defined(__linux__) || defined(__APPLE__)
   return NULL;
