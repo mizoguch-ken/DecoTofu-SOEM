@@ -114,6 +114,11 @@
 /* Max cyclic mailbox messages handled per EtherCAT cycle (SOEM ec_sample). */
 #define ECAT_MBX_HANDLER_LIMIT  4
 
+/* Bounded join timeout used by ec_free_parcel() when guarding an active thread. */
+#ifndef EC_FREE_PARCEL_WAIT_MS
+#define EC_FREE_PARCEL_WAIT_MS  2000
+#endif
+
 /* DC drift correction, the same constants as the reference loop in
    SOEM reference code. */
 #define EC_SYNC_REF_NSEC        50000   /* phase reference inside a cycle  */
@@ -402,35 +407,40 @@ ecx_parcelt * ec_malloc_parcel(ecx_contextt * context)
   return parcel;
 }
 
-/* Contract: the caller has to have set *dorun = FALSE and waited for the
-   cyclic thread to leave ecatthread() before calling this, otherwise it
-   releases memory that the live thread is still writing. ec_wait_thread()
-   below is what makes that wait possible; where the platform can not join the
-   thread the caller has to wait longer than one cycle. */
+/* Contract: the caller should have stopped and waited for the cyclic thread
+   before calling this (via ec_stop() or *dorun = FALSE + ec_wait_thread()).
+   On Windows and POSIX targets, if a thread handle is still active here,
+   ec_free_parcel() signals *dorun = FALSE and waits for the thread to exit
+   before freeing; if the thread cannot be confirmed exited, it returns
+   without freeing the parcel or its sub-blocks to avoid a use-after-free.
+   Where the platform cannot join threads, the caller must wait longer than
+   one cycle before calling this. */
 void ec_free_parcel(ecx_parcelt * parcel)
 {
   if(parcel != NULL)
   {
-    if(parcel->thread != NULL)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    if(parcel->thread != NULL && ec_thread_is_active(parcel))
     {
-#if defined(_WIN32)
-      HANDLE  handle = *parcel->thread;
+      int  stopped;
 
-      if(handle != NULL)
+      if(parcel->dorun != NULL)
       {
-        (void)CloseHandle(handle);
-        ec_thread_clear(parcel);
+        ec_atomic_store_bool(parcel->dorun, FALSE);
       }
-#elif defined(__linux__) || defined(__APPLE__)
-      if(ec_thread_is_active(parcel))
-      {
-        pthread_t  thread = ec_thread_load(parcel);
-
-        (void)pthread_detach(thread);
-        ec_thread_clear(parcel);
-      }
+#if defined(_WIN32) \
+    || defined(DECOTOFUSOEM_HAVE_PTHREAD_CLOCKJOIN_NP) \
+    || defined(DECOTOFUSOEM_HAVE_PTHREAD_TIMEDJOIN_NP)
+      stopped = ec_wait_thread(parcel, EC_FREE_PARCEL_WAIT_MS);
+#else
+      stopped = ec_wait_thread(parcel, -1);
 #endif
+      if(stopped != 1)
+      {
+        return;
+      }
     }
+#endif
     ec_free_blocks(parcel, ec_parcel_blocks, EC_BLOCKS(ec_parcel_blocks));
     parcel->context = NULL;
     osal_free(parcel);
@@ -491,8 +501,9 @@ static int ec_timespec_le(const struct timespec * a, const struct timespec * b)
   return a->tv_nsec <= b->tv_nsec;
 }
 
-/* Round the first deadline up to the next whole millisecond so cycles begin
-   on a clean millisecond boundary. */
+/* Advance the first deadline strictly past now to the next whole millisecond
+   boundary (even when now is already on an exact millisecond) so the first
+   cycle starts cleanly in the future. */
 static void ec_timer_start(ec_timert * timer)
 {
   long  next_msec;
@@ -1086,8 +1097,12 @@ ec_adaptert * ec_adapters(void)
   }
   for (device = alldevs; device != NULL; device = device->next)
   {
-    /* fact F1: allocated zeroed, so an unused name or description stays the
-       empty string the JVM reads instead of heap garbage. */
+    if (device->name == NULL || device->name[0] == '\0')
+    {
+      continue;
+    }
+    /* fact F1: allocated zeroed, so an unused description stays the empty
+       string the JVM reads instead of heap garbage. */
     adapter = (ec_adaptert *)ec_alloc(sizeof(ec_adaptert));
     if (adapter == NULL)
     {
@@ -1103,11 +1118,8 @@ ec_adaptert * ec_adapters(void)
     {
       ret_adapter = adapter;
     }
-    if (device->name != NULL)
-    {
-      strncpy(adapter->name, device->name, EC_MAXLEN_ADAPTERNAME - 1);
-      adapter->name[EC_MAXLEN_ADAPTERNAME - 1] = '\0';
-    }
+    strncpy(adapter->name, device->name, EC_MAXLEN_ADAPTERNAME - 1);
+    adapter->name[EC_MAXLEN_ADAPTERNAME - 1] = '\0';
     if (device->description != NULL)
     {
       strncpy(adapter->desc, device->description, EC_MAXLEN_ADAPTERNAME - 1);
@@ -1134,6 +1146,10 @@ ec_adaptert * ec_adapters(void)
   }
   for (i = 0; ids[i].if_index != 0; i++)
   {
+    if (ids[i].if_name == NULL || ids[i].if_name[0] == '\0')
+    {
+      continue;
+    }
     adapter = (ec_adaptert *)ec_alloc(sizeof(ec_adaptert));
     if (adapter == NULL)
     {
@@ -1149,13 +1165,10 @@ ec_adaptert * ec_adapters(void)
     {
       ret_adapter = adapter;
     }
-    if (ids[i].if_name != NULL)
-    {
-      strncpy(adapter->name, ids[i].if_name, EC_MAXLEN_ADAPTERNAME - 1);
-      adapter->name[EC_MAXLEN_ADAPTERNAME - 1] = '\0';
-      strncpy(adapter->desc, ids[i].if_name, EC_MAXLEN_ADAPTERNAME - 1);
-      adapter->desc[EC_MAXLEN_ADAPTERNAME - 1] = '\0';
-    }
+    strncpy(adapter->name, ids[i].if_name, EC_MAXLEN_ADAPTERNAME - 1);
+    adapter->name[EC_MAXLEN_ADAPTERNAME - 1] = '\0';
+    strncpy(adapter->desc, ids[i].if_name, EC_MAXLEN_ADAPTERNAME - 1);
+    adapter->desc[EC_MAXLEN_ADAPTERNAME - 1] = '\0';
     prev_adapter = adapter;
   }
   if_freenameindex(ids);

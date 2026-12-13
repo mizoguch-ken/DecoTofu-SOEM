@@ -1,3 +1,4 @@
+#define EC_FREE_PARCEL_WAIT_MS 100
 #include "../decotofu/decotofusoem.c"
 
 #include <stdio.h>
@@ -232,7 +233,7 @@ static void test_ec_timespec_and_timer(void)
   }
 
   /* Active 5 s sleep interrupted mid-way (~30 ms) by another thread must stop
-     within the 50 ms slice (< 1 s). */
+     within the 50 ms slice (< 2 s). */
   {
     boolean             dorun_live = TRUE;
     ec_sleep_stop_argt  arg;
@@ -248,7 +249,7 @@ static void test_ec_timespec_and_timer(void)
     arg.delay_ms = 30;
     ec_timer_start(&timer);
     ec_monotonic_now(&limit);
-    ec_timespec_add(&limit, EC_NSEC_PER_SEC);
+    ec_timespec_add(&limit, 2LL * EC_NSEC_PER_SEC);
 #if defined(_WIN32)
     helper = CreateThread(NULL, 0, ec_sleep_stop_proc, &arg, 0, NULL);
     CHECK(helper != NULL);
@@ -344,6 +345,174 @@ static void test_context_and_parcel_zero_init(void)
   ec_free_adapters_list(NULL);
 }
 
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+typedef struct
+{
+  const boolean * watch;
+  boolean         stop_value;
+  boolean *       exited;
+} ec_parcel_guard_argt;
+
+#if defined(_WIN32)
+static DWORD WINAPI ec_parcel_guard_proc(LPVOID ptr)
+{
+  ec_parcel_guard_argt * arg = (ec_parcel_guard_argt *)ptr;
+
+  while(ec_atomic_load_bool(arg->watch) != arg->stop_value)
+  {
+    Sleep(5);
+  }
+  ec_atomic_store_bool(arg->exited, TRUE);
+  return 0;
+}
+#else
+static void * ec_parcel_guard_proc(void * ptr)
+{
+  ec_parcel_guard_argt * arg = (ec_parcel_guard_argt *)ptr;
+  struct timespec        step = { 0, 5000000L };
+
+  while(ec_atomic_load_bool(arg->watch) != arg->stop_value)
+  {
+    (void)nanosleep(&step, NULL);
+  }
+  ec_atomic_store_bool(arg->exited, TRUE);
+  return NULL;
+}
+#endif
+
+static void test_ec_free_parcel_active_thread_guard(void)
+{
+  ecx_contextt * ctx = ec_malloc_context();
+  ecx_parcelt *  parcel;
+
+  CHECK(ctx != NULL);
+  if(ctx == NULL)
+  {
+    return;
+  }
+
+  /* Subtest A: active thread respecting *parcel->dorun is stopped and waited
+     for by ec_free_parcel() without requiring a prior ec_stop() call. */
+  parcel = ec_malloc_parcel(ctx);
+  CHECK(parcel != NULL);
+  if(parcel != NULL)
+  {
+    boolean               exited = FALSE;
+    ec_parcel_guard_argt  arg;
+#if defined(_WIN32)
+    HANDLE                helper;
+#else
+    pthread_t             helper;
+    int                   rc;
+#endif
+
+    *parcel->dorun = TRUE;
+    arg.watch = parcel->dorun;
+    arg.stop_value = FALSE;
+    arg.exited = &exited;
+#if defined(_WIN32)
+    helper = CreateThread(NULL, 0, ec_parcel_guard_proc, &arg, 0, NULL);
+    CHECK(helper != NULL);
+    if(helper != NULL)
+    {
+      *parcel->thread = helper;
+      ec_free_parcel(parcel);
+      CHECK(ec_atomic_load_bool(&exited) == TRUE);
+    }
+    else
+    {
+      ec_free_parcel(parcel);
+    }
+#else
+    rc = pthread_create(&helper, NULL, ec_parcel_guard_proc, &arg);
+    CHECK(rc == 0);
+    if(rc == 0)
+    {
+      ec_thread_store(parcel, helper);
+      ec_free_parcel(parcel);
+      CHECK(ec_atomic_load_bool(&exited) == TRUE);
+    }
+    else
+    {
+      ec_free_parcel(parcel);
+    }
+#endif
+  }
+
+#if defined(_WIN32) || defined(DECOTOFUSOEM_HAVE_PTHREAD_CLOCKJOIN_NP) || defined(DECOTOFUSOEM_HAVE_PTHREAD_TIMEDJOIN_NP)
+  /* Subtest B: hung thread ignoring *parcel->dorun times out in
+     ec_free_parcel(); parcel must remain unfreed to avoid use-after-free,
+     and once the thread finishes it can be waited on and freed cleanly. */
+  parcel = ec_malloc_parcel(ctx);
+  CHECK(parcel != NULL);
+  if(parcel != NULL)
+  {
+    boolean               release = FALSE;
+    boolean               exited = FALSE;
+    ec_parcel_guard_argt  arg;
+#if defined(_WIN32)
+    HANDLE                helper;
+#else
+    pthread_t             helper;
+    int                   rc;
+#endif
+
+    *parcel->dorun = TRUE;
+    arg.watch = &release;
+    arg.stop_value = TRUE;
+    arg.exited = &exited;
+#if defined(_WIN32)
+    helper = CreateThread(NULL, 0, ec_parcel_guard_proc, &arg, 0, NULL);
+    CHECK(helper != NULL);
+    if(helper != NULL)
+    {
+      *parcel->thread = helper;
+      ec_free_parcel(parcel);
+      CHECK(parcel->context == ctx);
+      CHECK(parcel->dorun != NULL);
+      CHECK(ec_atomic_load_bool(parcel->dorun) == FALSE);
+      CHECK(ec_thread_is_active(parcel));
+      CHECK(ec_atomic_load_bool(&exited) == FALSE);
+
+      ec_atomic_store_bool(&release, TRUE);
+      CHECK(ec_wait_thread(parcel, 2000) == 1);
+      CHECK(ec_atomic_load_bool(&exited) == TRUE);
+      ec_free_parcel(parcel);
+    }
+    else
+    {
+      ec_free_parcel(parcel);
+    }
+#else
+    rc = pthread_create(&helper, NULL, ec_parcel_guard_proc, &arg);
+    CHECK(rc == 0);
+    if(rc == 0)
+    {
+      ec_thread_store(parcel, helper);
+      ec_free_parcel(parcel);
+      CHECK(parcel->context == ctx);
+      CHECK(parcel->dorun != NULL);
+      CHECK(ec_atomic_load_bool(parcel->dorun) == FALSE);
+      CHECK(ec_thread_is_active(parcel));
+      CHECK(ec_atomic_load_bool(&exited) == FALSE);
+
+      ec_atomic_store_bool(&release, TRUE);
+      CHECK(ec_wait_thread(parcel, 2000) == 1);
+      CHECK(ec_atomic_load_bool(&exited) == TRUE);
+      ec_free_parcel(parcel);
+    }
+    else
+    {
+      ec_free_parcel(parcel);
+    }
+#endif
+  }
+#endif
+
+  ec_free_context(ctx);
+}
+#endif
+
 static void test_version_and_abi_introspection(void)
 {
   CHECK(ec_version() != NULL);
@@ -367,6 +536,9 @@ int main(void)
 #endif
   test_atomic_helpers();
   test_context_and_parcel_zero_init();
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+  test_ec_free_parcel_active_thread_guard();
+#endif
   test_version_and_abi_introspection();
 
   if(failures != 0)

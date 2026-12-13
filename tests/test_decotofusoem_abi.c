@@ -108,20 +108,27 @@ static void test_all_exports_resolve(void)
       }
 #endif
     }
-#if defined(__linux__)
+#if defined(_WIN32)
+    CHECK(GetProcAddress(handle, "ecatthread") == NULL);
+    CHECK(GetProcAddress(handle, "ec_sync") == NULL);
+    CHECK(GetProcAddress(handle, "ecx_setupnic") == NULL);
+    (void)FreeLibrary(handle);
+#elif defined(__linux__)
     CHECK(dlsym(handle, "ecatthread") == NULL);
     CHECK(dlsym(handle, "ec_sync") == NULL);
-#endif
-#if defined(_WIN32)
-    (void)FreeLibrary(handle);
+    CHECK(dlsym(handle, "ecx_setupnic") == NULL);
+    (void)dlclose(handle);
 #else
+    /* macOS Mach-O ld rejects --version-script so defined symbols are exported
+       globally there; non-export checks are intentionally skipped on macOS. */
     (void)dlclose(handle);
 #endif
   }
 
   (void)fclose(fp);
+  /* Verify parser parity with CMake's configure-time count and pin the ABI count. */
   CHECK(count == DECOTOFUSOEM_EXPORT_COUNT);
-  CHECK(count == 117);
+  CHECK(DECOTOFUSOEM_EXPORT_COUNT == 117);
 }
 
 static void test_introspection(void)
